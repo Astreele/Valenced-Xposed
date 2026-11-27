@@ -1,0 +1,15 @@
+Valenced Xposed
+===============
+
+This project packages the Android loader from the Valenced project so it can be
+built and installed as a standalone Xposed/LSPosed module.
+
+Original project:
+  https://github.com/Valenced/valenced
+  Copyright (C) Valenced contributors
+  Licensed under the GNU General Public License v3.0
+
+The bundled files under app/src/main/assets/ (valenced.bundle and manifest.json)
+are build artifacts of the Valenced project, taken from its official release.
+
+This project is not affiliated with Discord Inc.
