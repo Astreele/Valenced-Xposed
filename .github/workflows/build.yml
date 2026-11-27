@@ -16,15 +16,12 @@ jobs:
           distribution: temurin
           java-version: "25"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
 
       - name: Build release APK
         run: ./gradlew :app:assembleRelease --stacktrace
 
-      - name: Rename APK
+      - name: Prepare APK artifact
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk \
