@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <queries>
+        <package android:name="com.discord" />
+    </queries>
+
+    <application
+            android:allowBackup="false"
+            android:icon="@drawable/ic_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@drawable/ic_launcher"
+            android:supportsRtl="true"
+            tools:targetApi="31"
+    >
+        <meta-data
+                android:name="xposedmodule"
+                android:value="true"/>
+        <meta-data
+                android:name="xposeddescription"
+                android:value="⚛️ Supercharge your Discord experience. Valenced is a client modification for Discord mobile."/>
+        <meta-data
+                android:name="xposedminversion"
+                android:value="82"/>
+        <meta-data
+                android:name="xposedscope"
+                android:value="com.discord"
+        />
+
+        <service
+                android:name="androidx.work.impl.foreground.SystemForegroundService"
+                android:foregroundServiceType="dataSync"
+                tools:node="merge" />
+
+        <receiver
+                android:name=".updater.BootReceiver"
+                android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+                android:name=".updater.UpdateTriggerReceiver"
+                android:exported="true">
+            <intent-filter>
+                <action android:name="app.valenced.xposed.action.CHECK_UPDATES" />
+                <action android:name="app.valenced.xposed.action.RETRY_UPDATE" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+                android:name=".updater.InstallResultReceiver"
+                android:exported="false">
+            <intent-filter>
+                <action android:name="app.valenced.xposed.action.INSTALL_RESULT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
