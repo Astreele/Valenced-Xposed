@@ -7,14 +7,13 @@ import android.os.Build
 import android.os.StatFs
 import androidx.work.ListenableWorker
 import app.valenced.logger
+import app.valenced.xposed.ValencedConstants
 import app.valenced.xposed.httpClient
 import io.ktor.client.plugins.timeout
-import io.ktor.client.request.get
-import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.http.HttpHeaders
 import io.ktor.http.contentLength
-import io.ktor.http.HttpStatusCode
+import io.ktor.http.isSuccess
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +21,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.zip.ZipFile
 
 /**
@@ -167,76 +168,153 @@ class DiscordUpdater(private val context: Context) {
         var lastError: Throwable? = null
         for (mirror in MIRRORS) {
             val url = mirror + path
-            try {
-                log.i("Downloading $url")
-                downloadToFile(url, destination)
-                if (isValidApk(destination)) return
-                destination.delete()
-                lastError = IOException("Downloaded file is not a valid APK")
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                log.w("Download failed from $mirror", e)
-                lastError = e
+            for (attempt in 1..2) {
+                try {
+                    log.i("Downloading $url (attempt $attempt)")
+                    downloadToFile(url, destination)
+                    if (isValidApk(destination)) return
+                    destination.delete()
+                    lastError = IOException("Downloaded file is not a valid APK")
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    log.w("Download failed from $mirror on attempt $attempt", e)
+                    lastError = e
+                }
             }
         }
         throw IOException("Unable to download ${destination.name} from any mirror", lastError)
     }
 
     private suspend fun downloadToFile(url: String, destination: File) {
-        val part = File(destination.path + ".part")
-        val offset = part.takeIf { it.exists() }?.length() ?: 0L
+        val temp = File(destination.path + ".tmp")
+        if (temp.exists()) temp.delete()
 
-        val response = httpClient.get(url) {
+        try {
+            downloadWithKtor(url, temp, destination.name)
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            log.w("Ktor download failed for $url; falling back to native connection", e)
+            if (temp.exists()) temp.delete()
+            downloadWithHttpUrlConnection(url, temp, destination.name)
+        }
+
+        if (!temp.exists() || temp.length() <= 0) {
+            temp.delete()
+            throw IOException("Downloaded file is empty or missing: $url")
+        }
+
+        destination.delete()
+        if (!temp.renameTo(destination)) {
+            temp.copyTo(destination, overwrite = true)
+            temp.delete()
+        }
+    }
+
+    private suspend fun downloadWithKtor(url: String, tempFile: File, destinationName: String) {
+        httpClient.prepareGet(url) {
             timeout {
-                requestTimeoutMillis = 30 * 60 * 1000
-                socketTimeoutMillis = 60_000
+                requestTimeoutMillis = 30 * 60 * 1000L
+                socketTimeoutMillis = 180_000L
             }
-            if (offset > 0) header(HttpHeaders.Range, "bytes=$offset-")
-        }
+        }.execute { response ->
+            if (!response.status.isSuccess()) {
+                throw IOException("HTTP ${response.status} for $url")
+            }
 
-        if (response.status != HttpStatusCode.OK && response.status != HttpStatusCode.PartialContent) {
-            throw IOException("HTTP ${response.status} for $url")
-        }
-
-        val append = response.status == HttpStatusCode.PartialContent && offset > 0
-        if (!append) part.delete()
-
-        val total = (if (append) offset else 0L) + (response.contentLength() ?: 0L)
-        var copied = if (append) offset else 0L
-        var lastPercent = -1
-        var lastUpdate = 0L
-
-        FileOutputStream(part, append).use { out ->
             val channel = response.bodyAsChannel()
-            val buffer = ByteArray(256 * 1024)
-            while (true) {
-                val read = channel.readAvailable(buffer)
-                if (read < 0) break
-                out.write(buffer, 0, read)
-                copied += read
+            val total = response.contentLength() ?: 0L
+            var copied = 0L
+            var lastPercent = -1
+            var lastUpdate = 0L
 
-                if (total > 0) {
-                    val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
-                    val now = System.currentTimeMillis()
-                    if (percent != lastPercent && (percent % 2 == 0 || now - lastUpdate > 2_000)) {
-                        lastPercent = percent
-                        lastUpdate = now
-                        notifications.showProgress(
-                            "Updating Discord",
-                            "Downloading ${destination.name} ($percent%)…",
-                            percent,
-                        )
+            FileOutputStream(tempFile).use { out ->
+                val buffer = ByteArray(256 * 1024)
+                while (!channel.isClosedForRead) {
+                    val read = channel.readAvailable(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    copied += read
+
+                    if (total > 0) {
+                        val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                        val now = System.currentTimeMillis()
+                        if (percent != lastPercent && (percent % 2 == 0 || now - lastUpdate > 1_500)) {
+                            lastPercent = percent
+                            lastUpdate = now
+                            notifications.showProgress(
+                                "Updating Discord",
+                                "Downloading $destinationName ($percent%)…",
+                                percent,
+                            )
+                        }
                     }
                 }
+                out.fd.sync()
             }
-            out.fd.sync()
+        }
+    }
+
+    private fun downloadWithHttpUrlConnection(url: String, tempFile: File, destinationName: String) {
+        var currentUrl = url
+        var connection: HttpURLConnection? = null
+        for (redirect in 0..5) {
+            val u = URL(currentUrl)
+            val conn = (u.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 30_000
+                readTimeout = 120_000
+                setRequestProperty("User-Agent", ValencedConstants.USER_AGENT)
+            }
+            val status = conn.responseCode
+            if (status in 301..308) {
+                val loc = conn.getHeaderField("Location") ?: break
+                conn.disconnect()
+                currentUrl = loc
+                continue
+            }
+            if (status != HttpURLConnection.HTTP_OK) {
+                conn.disconnect()
+                throw IOException("HTTP $status from $currentUrl")
+            }
+            connection = conn
+            break
         }
 
-        if (part.length() <= 0) throw IOException("Downloaded file is empty: $url")
-        destination.delete()
-        if (!part.renameTo(destination)) {
-            part.copyTo(destination, overwrite = true)
-            part.delete()
+        val conn = connection ?: throw IOException("Failed to connect to $url")
+        try {
+            val total = conn.contentLengthLong
+            var copied = 0L
+            var lastPercent = -1
+            var lastUpdate = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(tempFile).use { out ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        copied += read
+
+                        if (total > 0) {
+                            val percent = ((copied * 100) / total).toInt().coerceIn(0, 100)
+                            val now = System.currentTimeMillis()
+                            if (percent != lastPercent && (percent % 2 == 0 || now - lastUpdate > 1_500)) {
+                                lastPercent = percent
+                                lastUpdate = now
+                                notifications.showProgress(
+                                    "Updating Discord",
+                                    "Downloading $destinationName ($percent%)…",
+                                    percent,
+                                )
+                            }
+                        }
+                    }
+                    out.fd.sync()
+                }
+            }
+        } finally {
+            conn.disconnect()
         }
     }
 
